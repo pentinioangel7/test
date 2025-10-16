@@ -1689,6 +1689,8 @@ app.get('/admin/walk-in-bookings', verifyClerkToken, requireAdmin, async (req, r
                 room_management_db.rooms r ON wb.roomTypeId = r.id
             LEFT JOIN
                 room_management_db.physical_rooms pr ON wb.physicalRoomId = pr.id
+            WHERE
+                wb.status NOT IN ('Checked-Out','Cancelled')
             ORDER BY
                 wb.checkInDateAndTime DESC
         `);
@@ -3525,8 +3527,8 @@ app.get('/admin/checked-out-bookings', verifyClerkToken, requireAdmin, async (re
                 discount_type: null, // Set to null
                 discount_amount: null, // Set to null or 0
                 guests: row.guests,
-                // Nights will be computed on the frontend for online bookings
-                nights: null, // Set to null here, will be computed on frontend
+                // Compute nights on backend for consistency in history details
+                nights: Math.max(0, differenceInDays(new Date(row.checkOutDate), new Date(row.checkInDate))),
                 firstName: row.first_name,
                 lastName: row.last_name,
                 email: row.email, // Mapped email
@@ -3594,7 +3596,10 @@ app.get('/admin/checked-out-bookings', verifyClerkToken, requireAdmin, async (re
                 discount_type: row.discount_type,
                 discount_amount: row.discount_amount,
                 guests: row.guests,
-                nights: row.nights, // Mapped nights
+                // Use provided nights; if unavailable, compute from dates
+                nights: (row.nights !== null && row.nights !== undefined)
+                  ? row.nights
+                  : Math.max(0, differenceInDays(new Date(row.checkOutDate), new Date(row.checkInDate))),
                 email: row.email, // Mapped email
                 phone: row.phone, // Mapped phone
                 idPictureUrl: row.idPictureUrl,
