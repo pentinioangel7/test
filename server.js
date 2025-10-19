@@ -133,64 +133,133 @@ io.on('connection', (socket) => {
     console.log(`[Socket.IO] User connected: ${socket.id}`);
 
     socket.on('disconnect', () => {
-        console.log(`[Socket.IO] User disconnected: ${socket.id}`);
-    });
-
-    // Optional: You can add specific event listeners here if needed,
-    // e.g., 'joinAdminRoom', 'joinUserRoom'
-});
-
+        console.log(`[Socket.IO] User disconnected: ${socket.i// Database connection pools for better resilience
 let roomDb;
 let bookingDb;
 let userDb;
 let walkInBookingDb;
 let feedbackDb;
 
-async function initDbs() {
+// Connection configuration with retry and timeout settings
+const dbConfig = {
+    host: process.env.DB_HOST,
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    port: process.env.DB_PORT,
+    acquireTimeout: 60000,
+    timeout: 60000,
+    reconnect: true,
+    idleTimeout: 300000,
+    connectionLimit: 10,
+    queueLimit: 0,
+    // Enable keep-alive to maintain connections
+    keepAliveInitialDelay: 0,
+    enableKeepAlive: true,
+    // Retry configuration
+    retryDelay: 2000,
+    maxRetries: 5
+};
+
+// Function to create a database pool with retry logic
+async function createDbPool(databaseName) {
+    const config = {
+        ...dbConfig,
+        database: databaseName,
+        waitForConnections: true,
+        // Handle connection errors gracefully
+        handleDisconnects: true
+    };
+
+    const pool = mysql.createPool(config);
+    
+    // Test the connection
     try {
-        roomDb = await mysql.createConnection({
-            host: process.env.DB_HOST,
-            user: process.env.DB_USER,
-            password: process.env.DB_PASSWORD,
-            database: process.env.ROOM_DB,
-            port: process.env.DB_PORT
-        });
-        console.log('Connected to Room Management Database (room_management_db)');
+        const connection = await pool.getConnection();
+        await connection.ping();
+        connection.release();
+        console.log(`✅ Connected to ${databaseName} database`);
+        return pool;
+    } catch (err) {
+        console.error(`❌ Failed to connect to ${databaseName}:`, err.message);
+        throw err;
+    }
+}
 
-        bookingDb = await mysql.createConnection({
-            host: process.env.DB_HOST,
-            user: process.env.DB_USER,
-            password: process.env.DB_PASSWORD,
-            database: process.env.BOOKING_DB,
-            port: process.env.DB_PORT
-        });
-        console.log('Connected to Booking Database (booking_db)');
+// Function to retry database operations
+async function retryDbOperation(operation, maxRetries = 3, delay = 1000) {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            return await operation();
+        } catch (err) {
+            console.warn(`Database operation attempt ${attempt} failed:`, err.message);
+            if (attempt === maxRetries) {
+                throw err;
+            }
+            await new Promise(resolve => setTimeout(resolve, delay * attempt));
+        }
+    }
+}
 
-        userDb = await mysql.createConnection({
-            host: process.env.DB_HOST,
-            user: process.env.DB_USER,
-            password: process.env.DB_PASSWORD,
-            database: process.env.USER_DB,
-            port: process.env.DB_PORT
-        });
-        console.log('Connected to User Database (user_db)');
+async function initDbs() {
+    const maxRetries = 5;
+    const retryDelay = 2000;
 
-        feedbackDb = await mysql.createConnection({
-            host: process.env.DB_HOST,
-            user: process.env.DB_USER,
-            password: process.env.DB_PASSWORD,
-            database: process.env.FEEDBACK_DB,
-            port: process.env.DB_PORT
-        });
-        console.log('Connected to Feedback Database (feedback_db)');
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            console.log(`🔄 Attempting to connect to databases (attempt ${attempt}/${maxRetries})...`);
 
-         walkInBookingDb = await mysql.createConnection({
-            host: process.env.DB_HOST,
-            user: process.env.DB_USER,
-            password: process.env.DB_PASSWORD,
-            database: process.env.WALKIN_DB,
-            port: process.env.DB_PORT
+            // Create connection pools instead of single connections
+            roomDb = await createDbPool(process.env.ROOM_DB);
+            bookingDb = await createDbPool(process.env.BOOKING_DB);
+            userDb = await createDbPool(process.env.USER_DB);
+            feedbackDb = await createDbPool(process.env.FEEDBACK_DB);
+            walkInBookingDb = await createDbPool(process.env.WALKIN_DB);
+
+            console.log('🎉 All database connections established successfully!');
+            
+            // Set up connection error handlers
+            setupConnectionErrorHandlers();
+            
+            return; // Success, exit the retry loop
+            
+        } catch (err) {
+            console.error(`❌ Database connection attempt ${attempt} failed:`, err.message);
+            
+            if (attempt === maxRetries) {
+                console.error('💥 All database connection attempts failed. Server will exit.');
+                process.exit(1);
+            }
+            
+            console.log(`⏳ Retrying in ${retryDelay}ms...`);
+            await new Promise(resolve => setTimeout(resolve, retryDelay));
+        }
+    }
+}
+
+// Set up error handlers for database connections
+function setupConnectionErrorHandlers() {
+    const pools = [
+        { name: 'Room DB', pool: roomDb },
+        { name: 'Booking DB', pool: bookingDb },
+        { name: 'User DB', pool: userDb },
+        { name: 'Feedback DB', pool: feedbackDb },
+        { name: 'Walk-in Booking DB', pool: walkInBookingDb }
+    ];
+
+    pools.forEach(({ name, pool }) => {
+        pool.on('connection', (connection) => {
+            console.log(`🔗 New connection established for ${name}`);
         });
+
+        pool.on('error', (err) => {
+            console.error(`❌ ${name} pool error:`, err.message);
+            if (err.code === 'PROTOCOL_CONNECTION_LOST') {
+                console.log(`🔄 Attempting to reconnect ${name}...`);
+                // The pool will automatically try to reconnect
+            }
+        });
+    });
+});
         console.log('Connected to Walk-In Booking Database (walk_in_booking_db)');
 
 
@@ -200,14 +269,93 @@ async function initDbs() {
     }
 }
 
-initDbs();
+// Initialize databases and ensure tables exist
+async function initializeApp() {
+    try {
+        await initDbs();
+        await ensureTablesExist();
+        console.log('🚀 Application initialization completed successfully!');
+    } catch (err) {
+        console.error('💥 Application initialization failed:', err);
+        process.exit(1);
+    }
+}
+
+// Function to ensure all required tables exist in the databases
+async function ensureTablesExist() {
+    console.log('🔍 Checking and creating required tables...');
+    
+    const tables = [
+        { db: roomDb, name: 'Room DB', tables: [
+            'CREATE TABLE IF NOT EXISTS rooms (id INT AUTO_INCREMENT PRIMARY KEY, room_number VARCHAR(50) UNIQUE NOT NULL, room_type VARCHAR(100) NOT NULL, price DECIMAL(10,2) NOT NULL, description TEXT, amenities TEXT, max_occupancy INT, images JSON, is_available BOOLEAN DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)',
+            'CREATE TABLE IF NOT EXISTS room_ratings (id INT AUTO_INCREMENT PRIMARY KEY, room_id INT, user_id VARCHAR(255), rating INT CHECK (rating >= 1 AND rating <= 5), review TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE)'
+        ]},
+        { db: bookingDb, name: 'Booking DB', tables: [
+            'CREATE TABLE IF NOT EXISTS bookings (id INT AUTO_INCREMENT PRIMARY KEY, booking_reference VARCHAR(100) UNIQUE NOT NULL, user_id VARCHAR(255) NOT NULL, room_id INT NOT NULL, check_in_date DATE NOT NULL, check_out_date DATE NOT NULL, total_amount DECIMAL(10,2) NOT NULL, status ENUM("pending", "confirmed", "cancelled", "completed") DEFAULT "pending", payment_status ENUM("pending", "paid", "refunded") DEFAULT "pending", created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)'
+        ]},
+        { db: userDb, name: 'User DB', tables: [
+            'CREATE TABLE IF NOT EXISTS users (id INT AUTO_INCREMENT PRIMARY KEY, clerk_user_id VARCHAR(255) UNIQUE NOT NULL, email VARCHAR(255) NOT NULL, first_name VARCHAR(100), last_name VARCHAR(100), phone VARCHAR(20), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)'
+        ]},
+        { db: feedbackDb, name: 'Feedback DB', tables: [
+            'CREATE TABLE IF NOT EXISTS testimonials (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, email VARCHAR(255), rating INT CHECK (rating >= 1 AND rating <= 5), review TEXT NOT NULL, status ENUM("pending", "approved", "rejected") DEFAULT "pending", created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)'
+        ]},
+        { db: walkInBookingDb, name: 'Walk-in Booking DB', tables: [
+            'CREATE TABLE IF NOT EXISTS walk_in_bookings (id INT AUTO_INCREMENT PRIMARY KEY, booking_reference VARCHAR(100) UNIQUE NOT NULL, customer_name VARCHAR(100) NOT NULL, customer_phone VARCHAR(20), customer_email VARCHAR(255), room_id INT NOT NULL, check_in_date DATE NOT NULL, check_out_date DATE NOT NULL, total_amount DECIMAL(10,2) NOT NULL, status ENUM("pending", "confirmed", "cancelled", "completed") DEFAULT "pending", payment_status ENUM("pending", "paid", "refunded") DEFAULT "pending", created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)'
+        ]}
+    ];
+
+    for (const { db, name, tables } of tables) {
+        try {
+            console.log(`📋 Setting up tables for ${name}...`);
+            for (const tableQuery of tables) {
+                await db.pool.execute(tableQuery);
+            }
+            console.log(`✅ ${name} tables ready`);
+        } catch (err) {
+            console.error(`❌ Failed to set up ${name} tables:`, err.message);
+            throw err;
+        }
+    }
+    
+    console.log('🎉 All database tables are ready!');
+}
+
+// Periodic health check for database connections
+function startHealthCheck() {
+    setInterval(async () => {
+        const pools = [
+            { name: 'Room DB', pool: roomDb },
+            { name: 'Booking DB', pool: bookingDb },
+            { name: 'User DB', pool: userDb },
+            { name: 'Feedback DB', pool: feedbackDb },
+            { name: 'Walk-in Booking DB', pool: walkInBookingDb }
+        ];
+
+        for (const { name, pool } of pools) {
+            try {
+                if (pool && pool.pool) {
+                    const connection = await pool.pool.getConnection();
+                    await connection.ping();
+                    connection.release();
+                }
+            } catch (err) {
+                console.warn(`⚠️  Health check failed for ${name}:`, err.message);
+            }
+        }
+    }, 30000); // Check every 30 seconds
+}
+
+// Start the application
+initializeApp().then(() => {
+    startHealthCheck();
+});
 
 
 // Ensure auxiliary tables exist (e.g., payment references)
 async function ensureAuxTables() {
     try {
         // History and workflow for user-submitted payment references
-        await bookingDb.execute(`
+        await bookingDb.pool.execute(`
             CREATE TABLE IF NOT EXISTS payment_references (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 booking_id INT NOT NULL,
@@ -353,32 +501,49 @@ const requireAdmin = async (req, res, next) => {
         }
     } catch (error) {
         console.error('Error checking admin role:', error);
-        return res.status(500).json({ error: 'Failed to verify admin role.' });
-    }
-};
-
-// ====================================================================
-// =====================TESTIMONIALS ROUTES============================
-// ====================================================================
-
-
-// Middleware to ensure required database connection(s) are available before handling requests
-// IMPORTANT: Only check the DBs relevant to the route so public endpoints don't fail when unrelated DBs are down
-const isDbHealthy = (db) => {
+        re// Enhanced database health check with actual connectivity testing
+const isDbHealthy = async (db) => {
     try {
-        return !!db && !(db.connection && db.connection._closing);
-    } catch (_) {
+        if (!db) return false;
+        
+        // For pools, test with a ping
+        if (db.pool) {
+            const connection = await db.pool.getConnection();
+            await connection.ping();
+            connection.release();
+            return true;
+        }
+        
+        // For single connections, check if they're not closing
+        return !(db.connection && db.connection._closing);
+    } catch (err) {
+        console.warn('Database health check failed:', err.message);
         return false;
     }
 };
 
-app.use((req, res, next) => {
+// Synchronous version for middleware (less accurate but faster)
+const isDbHealthySync = (db) => {
+    try {
+        if (!db) return false;
+        
+        // For pools, check if they have available connections
+        if (db.pool) {
+            return db.pool._allConnections && db.pool._allConnections.length > 0;
+        }
+        
+        // For single connections, check if they're not closing
+        return !(db.connection && db.connection._closing);
+    } catch (_) {
+        return false;
+    }
+};re availablapp.use(async (req, res, next) => {
     // Check if feedbackDb is initialized and not closing, and similarly for other dbs
     const path = req.path || '';
 
     // Routes that only need the feedback DB
     if (path.startsWith('/api/testimonials')) {
-        if (!isDbHealthy(feedbackDb)) {
+        if (!isDbHealthySync(feedbackDb)) {
             console.error('[HealthCheck] Feedback DB not available.');
             return res.status(500).json({ message: 'Testimonials service unavailable. Please try again later.' });
         }
@@ -387,7 +552,7 @@ app.use((req, res, next) => {
 
     // Routes that only need the room DB
     if (path === '/rooms' || path.startsWith('/rooms/') || path.startsWith('/room-ratings-summary')) {
-        if (!isDbHealthy(roomDb)) {
+        if (!isDbHealthySync(roomDb)) {
             console.error('[HealthCheck] Room DB not available.');
             return res.status(500).json({ message: 'Rooms service unavailable. Please try again later.' });
         }
@@ -395,7 +560,12 @@ app.use((req, res, next) => {
     }
 
     // For all other routes, keep the strict check (these typically depend on multiple DBs)
-    if (!isDbHealthy(feedbackDb) || !isDbHealthy(roomDb) || !isDbHealthy(bookingDb) || !isDbHealthy(userDb) || !isDbHealthy(walkInBookingDb)) {
+    if (!isDbHealthySync(feedbackDb) || !isDbHealthySync(roomDb) || !isDbHealthySync(bookingDb) || !isDbHealthySync(userDb) || !isDbHealthySync(walkInBookingDb)) {
+        console.error('[HealthCheck] One or more required databases are not available.');
+        return res.status(500).json({ message: 'Database connection error. Please try again later.' });
+    }
+    next();
+});kDb) || !isDbHealthy(roomDb) || !isDbHealthy(bookingDb) || !isDbHealthy(userDb) || !isDbHealthy(walkInBookingDb)) {
         console.error('[HealthCheck] One or more required databases are not available.');
         return res.status(500).json({ message: 'Database connection error. Please try again later.' });
     }
@@ -425,7 +595,7 @@ app.post('/api/testimonials', async (req, res) => {
 
     try {
         // Using prepared statements to prevent SQL injection
-        const [result] = await feedbackDb.execute(
+        const [result] = await feedbackDb.pool.execute(
             'INSERT INTO testimonials (name, address, review, rating, image_url) VALUES (?, ?, ?, ?, ?)',
             [name, address, review, rating, image_url]
         );
@@ -466,7 +636,7 @@ app.post('/api/user-profile', verifyClerkToken, uploadIdPicture.single('idPictur
             return res.status(400).json({ error: 'All profile fields (First Name, Last Name, Gender, Birth Date, Address, Phone Number) are required.' });
         }
 
-        const [rows] = await userDb.execute('SELECT * FROM users WHERE clerk_user_id = ?', [authenticatedUserId]);
+        const [rows] = await userDb.pool.execute('SELECT * FROM users WHERE clerk_user_id = ?', [authenticatedUserId]);
 
         if (rows.length > 0) {
             // User exists, update the profile.
@@ -481,13 +651,13 @@ app.post('/api/user-profile', verifyClerkToken, uploadIdPicture.single('idPictur
             updateParams.push(authenticatedUserId);
             const updateQuery = `UPDATE users SET ${updateFields.join(', ')} WHERE clerk_user_id = ?`;
 
-            await userDb.execute(updateQuery, updateParams);
+            await userDb.pool.execute(updateQuery, updateParams);
             res.status(200).json({ message: 'Profile updated successfully!' });
         } else {
             // New user, create the profile
             const insertQuery = 'INSERT INTO users (clerk_user_id, first_name, last_name, gender, birth_date, address, phone_number, email, id_picture_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)';
             const insertParams = [authenticatedUserId, firstName, lastName, gender, birthDate, address, phoneNumber, userEmail, idPictureUrl];
-            await userDb.execute(insertQuery, insertParams);
+            await userDb.pool.execute(insertQuery, insertParams);
             res.status(201).json({ message: 'Profile created successfully!' });
         }
     } catch (error) {
@@ -521,7 +691,7 @@ app.get('/api/user-profile/:clerkUserId', ClerkExpressRequireAuth(), async (req,
         }
 
         // The `SELECT *` query already fetches all columns, including `phone_number`, so no change is needed here.
-        const [rows] = await userDb.execute('SELECT * FROM users WHERE clerk_user_id = ?', [clerkUserId]);
+        const [rows] = await userDb.pool.execute('SELECT * FROM users WHERE clerk_user_id = ?', [clerkUserId]);
         if (rows.length > 0) {
             console.log(`[API/user-profile GET] Profile found for ${clerkUserId}.`);
             res.status(200).json(rows[0]);
@@ -548,16 +718,13 @@ app.get('/api/admin-dashboard', verifyClerkToken, async (req, res) => {
         }
 
         // Fetch all bookings (online) - still needed for the 'bookings' array in response
-        const [onlineBookings] = await bookingDb.execute('SELECT * FROM bookings');
+        const [onlineBookings] = await bookingDb.pool.execute('SELECT * FROM bookings');
 
         // Fetch all walk-in bookings - still needed for the 'walkInBookings' array in response
-        const [walkInBookings] = await walkInBookingDb.execute('SELECT * FROM bookings');
-
-        // Fetch all physical rooms (from room_management_db)
-        const [rooms] = await roomDb.execute('SELECT * FROM physical_rooms');
-
-        // Fetch all users
-        const [users] = await userDb.execute('SELECT * FROM users');
+        const [walkInBookings] = await walkInBookin        const [onlineRevenueRows] = await bookingDb.pool.execute(
+           "SELECT SUM(totalPrice) AS revenue FROM bookings WHERE (status = 'approved' AND isPaid = 1) OR status = 'checked_out'"
+        );   // Fetch all users
+        const [users] = await userDb.pool.execute('SELECT * FROM users');
 
         // Calculate total revenue from online bookings
         // MODIFIED: Include bookings that are 'approved' and 'isPaid=1' OR have a 'checked_out' status.
@@ -2207,9 +2374,8 @@ app.post('/bookings', verifyClerkToken, async (req, res) => {
                                                   // Or if it's strictly about 22 hours for *one* night:
                                                   // nights = durationInHours >= 22 ? 1 : 0; // This would only count 1 night if >= 22 hours, otherwise 0.
                                                   // Let's go with a more general approach for now, assuming 22 hours is the minimum for a full night.
-        nights = Math.max(1, Math.floor(durationInHours / 24)); // Calculate full 24-hour periods
-        if (durationInHours % 24 >= 22) { // If there's a partial day of 22+ hours, count it as an extra night
-            nights += 1;
+        nights = Math.max(1, Math.floor(durationInHours / 24)); // Calcula        bookingConnection = await bookingDb.pool.getConnection();
+        roomConnection = await roomDb.pool.getConnection(); // Acquire room management DB connection+= 1;
         }
         if (nights === 0 && durationInHours > 0) { // If less than 22 hours but more than 0, still count as 1 night (e.g., day use)
             nights = 1;
@@ -2328,11 +2494,10 @@ app.patch('/bookings/:id/extend', ClerkExpressRequireAuth(), async (req, res) =>
              AND (
                  (checkInDate < ? AND checkOutDate > ?)
              )`,
-            [originalBooking.roomId, originalBooking.id, extensionCheckOutDate, extensionCheckInDate]
-        );
-
-        if (conflictingBookings.length > 0) {
-            await bookingConnection.rollback();
+            [originalBooking.roomId, originalBooki    let bookingConnection;
+    try {
+        bookingConnection = await bookingDb.pool.getConnection();
+        await bookingConnection.beginTransaction();.rollback();
             return res.status(409).json({ error: 'Room type not available for the requested extension period.' });
         }
 
@@ -2593,9 +2758,9 @@ app.patch('/admin/bookings/:id/record-payment', verifyClerkToken, requireAdmin, 
 
         console.log(`[💾] Updating booking... New AmountPaid: ${newAmountPaid.toFixed(2)}, Status: ${paymentStatusForLog}`);
 
-        await bookingDb.execute(
-            'UPDATE bookings SET amountPaid = ?, isPaid = ?, actualPaymentTime = NOW(), payment_reference = NULL WHERE id = ?',
-            [newAmountPaid.toFixed(2), isFullyPaid, bookingId]
+        await bookingDb.exec        const [onlineRevenueRows] = await bookingDb.pool.execute(
+           "SELECT SUM(amountPaid) AS revenue FROM bookings WHERE status != 'rejected' AND status != 'cancelled'"
+        );, bookingId]
         );
 
         // Mark any pending reference rows as verified and store verified amount
@@ -3486,9 +3651,50 @@ app.get('/admin/checked-out-bookings', verifyClerkToken, requireAdmin, async (re
             const searchParamsWalkIn = search ? [`%${search}%`, `%${search}%`, `%${search}%`] : [];
 
             const [walkInResults] = await walkInBookingDb.query(
-                `SELECT
-                    wb.id, wb.firstName, wb.lastName, wb.physicalRoomId,
-                    wb.checkInDateAndTime AS checkInDate,
+   server.listen(PORT, '0.0.0.0', () => { 
+    console.log(`Server running on http://localhost:${PORT}`);
+});
+
+// Graceful shutdown handler
+process.on('SIGINT', async () => {
+    console.log('\n🛑 Received SIGINT. Gracefully shutting down...');
+    
+    try {
+        // Close all database pools
+        if (roomDb && roomDb.pool) {
+            await roomDb.pool.end();
+            console.log('✅ Room DB pool closed');
+        }
+        if (bookingDb && bookingDb.pool) {
+            await bookingDb.pool.end();
+            console.log('✅ Booking DB pool closed');
+        }
+        if (userDb && userDb.pool) {
+            await userDb.pool.end();
+            console.log('✅ User DB pool closed');
+        }
+        if (feedbackDb && feedbackDb.pool) {
+            await feedbackDb.pool.end();
+            console.log('✅ Feedback DB pool closed');
+        }
+        if (walkInBookingDb && walkInBookingDb.pool) {
+            await walkInBookingDb.pool.end();
+            console.log('✅ Walk-in Booking DB pool closed');
+        }
+        
+        console.log('🎉 All database connections closed gracefully');
+        process.exit(0);
+    } catch (err) {
+        console.error('❌ Error during shutdown:', err);
+        process.exit(1);
+    }
+});
+
+process.on('SIGTERM', async () => {
+    console.log('\n🛑 Received SIGTERM. Gracefully shutting down...');
+    // Same shutdown logic as SIGINT
+    process.emit('SIGINT');
+});          wb.checkInDateAndTime AS checkInDate,
                     wb.checkOutDateAndTime AS checkOutDate,
                     wb.totalPrice, wb.amountPaid, wb.isPaid, wb.lateCheckOutFee, wb.earlyCheckInFee,
                     wb.discount_type, wb.discount_amount, wb.guests, wb.nights, -- Added nights for walk-in bookings
